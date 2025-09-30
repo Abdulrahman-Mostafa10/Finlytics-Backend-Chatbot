@@ -1,0 +1,84 @@
+openapi: 3.0.0
+info:
+  title: Chatbot Backend API
+  version: 1.0.0
+  description: |
+    This is the official backend API for the Chatbot Service.  
+    It provides endpoints for sending prompts to the AI chatbot and receiving responses.
+    Built with best practices in mind for production-ready, maintainable services.
+  contact:
+    name: Finlytics Team
+    email: support@finlytics.com
+    url: https://finlytics.com
+servers:
+  - url: http://localhost:3000
+    description: Local development server
+  - url: https://api.finlytics.com
+    description: Production server
+
+tags:
+  - name: Chatbot
+    description: Operations related to the AI Chatbot
+
+paths:
+  /v1/chatbot/send:
+    post:
+      tags:
+        - Chatbot
+      summary: Send a prompt to the Chatbot
+      description: |
+        Sends a user prompt to the AI Chatbot and returns the generated response.  
+        The prompt must be a non-empty string with a maximum length of 10,000 characters.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - prompt
+              properties:
+                prompt:
+                  type: string
+                  description: The user's input prompt to the chatbot
+                  minLength: 1
+                  maxLength: 10000
+                  example: "Write a short story about AI and humans coexisting."
+      responses:
+        '200':
+          description: Successfully received prompt and generated response
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  response:
+                    type: string
+                    description: The chatbot's reply to the provided prompt
+                    example: "Once upon a time, humans and AI worked together to build a better world..."
+        '400':
+          description: Invalid prompt or validation error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: Internal server error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+components:
+  schemas:
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          description: A human-readable error message
+          example: "Prompt must be a non-empty string"
+        code:
+          type: string
+          description: Internal error code for programmatic handling
+          example: "SEND_INVALID_PROMPT"

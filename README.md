@@ -1,1 +1,1 @@
-# Finlytics-Backend-Chatbot
+# Backend Service for Chatbot Communication

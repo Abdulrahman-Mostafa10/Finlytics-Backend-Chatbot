@@ -1,0 +1,370 @@
+trigger:
+  - develop
+
+pr: none
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+resources:
+  repositories:
+    - repository: devops-repo
+      type: githubenterprise
+      endpoint: IBM-Finlytics-Connection
+      name: Cashlytics/DevOps
+      ref: refs/heads/feature/helm-charts
+
+variables:
+  acrName: 'finlyticsregistry'                       
+  acrLoginServer: 'finlyticsregistry.azurecr.io'  
+  imageRepository: 'backend-chatbot'
+
+  subscriptionId: '39b5a371-1d5a-4704-9ba6-f7b431ac6725'
+  resourceGroup: 'Finlytics'
+  aksCluster: 'Finlytics-Cluster'
+  k8sNamespace: 'default'
+
+  dockerfilePath: 'Dockerfile'
+  buildContext: '.'
+  imageTag: '$(Build.BuildId)'
+
+  deploymentName: 'backend-chatbot'
+
+  SonarQubeServiceConnection: 'Finlytics-SonarQube'
+  SonarProjectKey: 'finlytics-backend-chatbot'                     
+  SonarProjectName: 'finlytics-backend-chatbot'
+  SonarSources: '.'               
+  SonarExclusions: '**/node_modules/**,**/dist/**,**/coverage/**,**/*.log,**/*.json,README.md,docker-compose.yaml,dev.DockerFile'
+  SonarCoverageReportPaths: 'coverage/lcov.info'
+
+stages:
+# ---------------------------
+# 1. Build & Push
+# ---------------------------
+- stage: BuildAndPush
+  displayName: Build and Push
+  jobs:
+  - job: BuildPush
+    displayName: Build & Push to ACR
+    steps:
+    - checkout: self
+
+    # SonarQube (1/3): Prepare CLI scanner
+    - task: SonarQubePrepare@7
+      displayName: 'SonarQube: Prepare Analysis'
+      inputs:
+        SonarQube: '$(SonarQubeServiceConnection)'
+        scannerMode: 'CLI'
+        configMode: 'manual'
+        cliProjectKey: '$(SonarProjectKey)'
+        cliProjectName: '$(SonarProjectName)'
+        cliSources: '$(SonarSources)'
+        extraProperties: |
+          sonar.branch.name=  
+          sonar.projectVersion=$(Build.BuildId)
+          sonar.sourceEncoding=UTF-8
+          sonar.exclusions=$(SonarExclusions)
+
+    # shows Docker version and environment for debugging purposes
+    - script: |
+        set -e
+        docker --version
+        docker info --format '{{.OSType}}' | xargs echo "Docker is running in container mode:"
+      displayName: 'Docker Information'
+
+    - task: AzureCLI@2
+      displayName: 'ACR Login using RBAC'
+      inputs:
+        azureSubscription: 'Finlytics-RM'
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -e
+          az account set --subscription "$(subscriptionId)"
+          az acr login -n "$(acrName)"
+
+    - script: |
+        set -e
+        echo "Building image..."
+        docker build \
+          -f "$(dockerfilePath)" \
+          -t "$(acrLoginServer)/$(imageRepository):latest" \
+          -t "$(acrLoginServer)/$(imageRepository):$(imageTag)" \
+          "$(buildContext)"
+
+        echo "Pushing image tags..."
+        docker push "$(acrLoginServer)/$(imageRepository):latest"
+        docker push "$(acrLoginServer)/$(imageRepository):$(imageTag)"
+      displayName: 'Build & Push to ACR'
+
+    # SonarQube (2/3): Analyze
+    - task: SonarQubeAnalyze@7
+      displayName: 'SonarQube: Analyze'
+
+    # SonarQube (3/3): Publish Quality Gate
+    - task: SonarQubePublish@7
+      displayName: 'SonarQube: Publish Quality Gate'
+      inputs:
+        pollingTimeoutSec: '300'
+      # non-blocking
+      continueOnError: true
+
+    # optional: print a warning if QG failed but we kept going
+    - script: |
+        echo "##[warning]SonarQube Quality Gate failed — proceeding (non-blocking)."
+        echo "Review the project page in SonarQube for details."
+      displayName: 'Note: Quality Gate failed'
+      condition: eq(variables['Agent.JobStatus'], 'SucceededWithIssues')
+
+# ---------------------------
+# 2. Trivy Security Scan
+# ---------------------------
+- stage: Trivy
+  displayName: Security Scan (Trivy)
+  dependsOn: BuildAndPush
+  jobs:
+  - job: TrivyScan
+    displayName: Run Full Trivy Scan
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - checkout: self
+
+    - task: CmdLine@2
+      displayName: 'Prepare Report Folder'
+      inputs:
+        script: mkdir -p trivy-reports
+
+    - task: CmdLine@2
+      displayName: 'Install Trivy'
+      inputs:
+        script: |
+          echo "Installing Trivy..."
+          curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh
+          export PATH=$PATH:./bin
+          trivy --version
+
+    - task: AzureCLI@2
+      displayName: 'Login to ACR & Run Full Trivy Scans'
+      inputs:
+        azureSubscription: 'Finlytics-RM'
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -e
+          export PATH=$PATH:$(Build.SourcesDirectory)/bin
+          mkdir -p trivy-reports
+
+          ALL_LOG="trivy-reports/all-logs.txt"
+
+          echo "Logging into ACR..."
+          az acr login --name $(acrName)
+
+          ###########################
+          # 1. IMAGE SCAN
+          ###########################
+          echo "=== IMAGE SCAN ===" | tee -a $ALL_LOG
+          trivy image --scanners vuln,secret,license \
+            --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
+            --format table $(acrLoginServer)/$(imageRepository):$(imageTag) | tee -a $ALL_LOG
+
+          trivy image --scanners vuln,secret,license \
+            --severity UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL \
+            --format json \
+            --output trivy-reports/image-report.json \
+            $(acrLoginServer)/$(imageRepository):$(imageTag) || true
+
+          # CSV: all severities
+          jq -r '
+            ["Type","Target","VulnerabilityID","PkgName","InstalledVersion","Severity","Title","PrimaryURL"],
+            (.Results[]?.Vulnerabilities[]? | select(.Severity=="LOW" or .Severity=="MEDIUM" or .Severity=="HIGH" or .Severity=="CRITICAL") | [
+              "Image",
+              .Target,
+              .VulnerabilityID,
+              .PkgName,
+              .InstalledVersion,
+              .Severity,
+              (.Title | gsub("\n"; " ") | gsub("\""; "")),
+              .PrimaryURL
+            ]) | @csv
+          ' trivy-reports/image-report.json > trivy-reports/image-report.csv
+
+          # CSV: critical only
+          jq -r '
+            ["Type","Target","VulnerabilityID","PkgName","InstalledVersion","Severity","Title","PrimaryURL"],
+            (.Results[]?.Vulnerabilities[]? | select(.Severity=="HIGH" or .Severity=="CRITICAL") | [
+              "Image",
+              .Target,
+              .VulnerabilityID,
+              .PkgName,
+              .InstalledVersion,
+              .Severity,
+              (.Title | gsub("\n"; " ") | gsub("\""; "")),
+              .PrimaryURL
+            ]) | @csv
+          ' trivy-reports/image-report.json > trivy-reports/image-critical-report.csv || true
+
+          ###########################
+          # 2. FILESYSTEM SCAN
+          ###########################
+          echo "=== FILESYSTEM SCAN ===" | tee -a $ALL_LOG
+          trivy fs --scanners secret,config \
+            --severity LOW,MEDIUM,HIGH,CRITICAL \
+            --format table $(Build.SourcesDirectory) | tee -a $ALL_LOG
+
+          trivy fs --scanners secret,config \
+            --severity LOW,MEDIUM,HIGH,CRITICAL \
+            --format json \
+            --output trivy-reports/fs-report.json $(Build.SourcesDirectory) || true
+
+          # CSV: misconfigurations
+          jq -r '
+            ["Type","Target","ID","AVDID","Severity","Title","Message","PrimaryURL"],
+            (.Results[]?.Misconfigurations[]? | select(.Severity=="LOW" or .Severity=="MEDIUM" or .Severity=="HIGH" or .Severity=="CRITICAL") | [
+              "Filesystem",
+              .Target,
+              .ID,
+              .AVDID,
+              .Severity,
+              (.Title | gsub("\n"; " ") | gsub("\""; "")),
+              (.Message | gsub("\n"; " ") | gsub("\""; "")),
+              .PrimaryURL
+            ]) | @csv
+          ' trivy-reports/fs-report.json > trivy-reports/fs-report.csv
+
+          ###########################
+          # 3. HELM/K8S CONFIG SCAN
+          ###########################
+          CHART_DIR="$BUILD_SOURCESDIRECTORY/backend-chatbot-helm"
+          if [ ! -d "$CHART_DIR" ]; then
+            FOUND=$(find "$BUILD_SOURCESDIRECTORY" -type d -name "backend-chatbot-helm" -print -quit)
+            if [ -n "$FOUND" ]; then
+              CHART_DIR="$FOUND"
+            else
+              echo "WARNING: Helm chart directory not found, skipping config scan."
+              CHART_DIR=""
+            fi
+          fi
+
+          if [ -n "$CHART_DIR" ]; then
+            echo "=== CONFIG SCAN (Helm/K8s) ===" | tee -a $ALL_LOG
+            trivy config --severity LOW,MEDIUM,HIGH,CRITICAL \
+              --format table "$CHART_DIR" | tee -a $ALL_LOG
+
+            trivy config --severity LOW,MEDIUM,HIGH,CRITICAL \
+              --format json --output trivy-reports/config-report.json "$CHART_DIR" || true
+
+            # CSV
+            jq -r '
+              ["Type","Target","ID","AVDID","Severity","Title","Message","PrimaryURL"],
+              (.Results[]?.Misconfigurations[]? | select(.Severity=="LOW" or .Severity=="MEDIUM" or .Severity=="HIGH" or .Severity=="CRITICAL") | [
+                "Config",
+                .Target,
+                .ID,
+                .AVDID,
+                .Severity,
+                (.Title | gsub("\n"; " ") | gsub("\""; "")),
+                (.Message | gsub("\n"; " ") | gsub("\""; "")),
+                .PrimaryURL
+              ]) | @csv
+            ' trivy-reports/config-report.json > trivy-reports/config-report.csv
+          fi
+
+          ###########################
+          # 4. OPTIONAL IaC SCAN
+          ###########################
+          if [ -d "$(Build.SourcesDirectory)/iac" ]; then
+            echo "=== IaC SCAN ===" | tee -a $ALL_LOG
+            trivy config --severity LOW,MEDIUM,HIGH,CRITICAL \
+              --format table "$(Build.SourcesDirectory)/iac" | tee -a $ALL_LOG
+
+            trivy config --severity LOW,MEDIUM,HIGH,CRITICAL \
+              --format json --output trivy-reports/iac-report.json "$(Build.SourcesDirectory)/iac" || true
+
+            jq -r '
+              ["Type","Target","ID","AVDID","Severity","Title","Message","PrimaryURL"],
+              (.Results[]?.Misconfigurations[]? | select(.Severity=="LOW" or .Severity=="MEDIUM" or .Severity=="HIGH" or .Severity=="CRITICAL") | [
+                "IaC",
+                .Target,
+                .ID,
+                .AVDID,
+                .Severity,
+                (.Title | gsub("\n"; " ") | gsub("\""; "")),
+                (.Message | gsub("\n"; " ") | gsub("\""; "")),
+                .PrimaryURL
+              ]) | @csv
+            ' trivy-reports/iac-report.json > trivy-reports/iac-report.csv
+          fi
+
+    - task: PublishBuildArtifacts@1
+      displayName: 'Publish Trivy Reports'
+      inputs:
+        PathtoPublish: 'trivy-reports'
+        ArtifactName: 'trivy-reports'
+        publishLocation: 'Container'
+
+# ---------------------------
+# 3. Deploy with Helm
+# ---------------------------
+- stage: Deploy
+  displayName: Deploy to AKS
+  dependsOn: Trivy
+  condition: succeededOrFailed()
+  jobs:
+  - job: HelmDeploy
+    displayName: Helm Upgrade/Install Chart
+    steps:
+    - checkout: devops-repo
+
+    - task: HelmInstaller@1
+      displayName: 'Install Helm 3'
+      inputs:
+        helmVersionToInstall: 'latest'
+
+    - task: AzureCLI@2
+      displayName: 'Apply Helm Chart to AKS'
+      inputs:
+        azureSubscription: 'Finlytics-RM'
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+
+          echo "Setting Azure subscription context…"
+          az account set --subscription "$(subscriptionId)"
+
+          echo "Fetching AKS credentials…"
+          az aks get-credentials -g "$(resourceGroup)" -n "$(aksCluster)" --overwrite-existing
+
+          REPO_ROOT="$(Build.SourcesDirectory)"
+          RELEASE="$(deploymentName)"
+          NAMESPACE="$(k8sNamespace)"
+          IMAGE_TAG="$(Build.BuildId)"
+
+          echo "Workspace root:"
+          ls -la "$(Build.SourcesDirectory)"
+
+          if [ -f "$REPO_ROOT/backend-chatbot-helm/Chart.yaml" ]; then
+            CHART_DIR="$REPO_ROOT/backend-chatbot-helm"
+          else
+            echo "backend-chatbot-helm not at expected path, searching…"
+            FOUND="$(find "$REPO_ROOT" -type f -name Chart.yaml -path '*/backend-chatbot-helm/Chart.yaml' -print -quit || true)"
+            if [ -n "$FOUND" ]; then
+              CHART_DIR="$(dirname "$FOUND")"
+            else
+              echo "ERROR: Could not find 'backend-chatbot-helm/Chart.yaml' under $REPO_ROOT"
+              exit 1
+            fi
+          fi
+
+          echo "Using chart: $CHART_DIR"
+          test -f "$CHART_DIR/Chart.yaml" || { echo "Chart.yaml missing at $CHART_DIR"; exit 1; }
+
+          echo "Ensuring namespace exists…"
+          kubectl get ns "$NAMESPACE" >/dev/null 2>&1 || kubectl create ns "$NAMESPACE"
+
+          echo "Deploying $RELEASE with image.tag=$IMAGE_TAG"
+          helm upgrade --install "$RELEASE" "$CHART_DIR" \
+            --namespace "$NAMESPACE" \
+            --set image.tag="$IMAGE_TAG" \
+            --wait --timeout 10m --atomic
